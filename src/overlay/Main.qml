@@ -413,6 +413,7 @@ Window {
                     visible: win.desiredLevel > 0
                     theme: appTheme
                     s: win.s
+                    steppedPulse: config.experimentalSteppedPulse
                 }
 
                 RowLayout {                       // connection problem / "opencode missing" helper
@@ -436,6 +437,15 @@ Window {
                     }
                 }
 
+                InteractionCard {                 // permission / question / form from opencode, answered here
+                    id: interactionCard
+                    Layout.fillWidth: true
+                    theme: appTheme
+                    s: win.s
+                    interaction: interactions
+                    onVisibleChanged: if (visible) forceActiveFocus()
+                }
+
                 Rectangle {                       // status bar: activity + permission answers + stop
                     id: statusBar
                     Layout.fillWidth: true
@@ -453,17 +463,15 @@ Window {
                         anchors.rightMargin: Math.round(5 * win.s)
                         spacing: Math.round(7 * win.s)
 
-                        Rectangle {                   // pulsing activity dot
+                        PulseDot {                    // pulsing activity dot
                             Layout.preferredWidth: Math.round(6 * win.s)
                             Layout.preferredHeight: Layout.preferredWidth
                             radius: width / 2
                             color: win.st === "error" ? appTheme.danger : appTheme.accent
-                            SequentialAnimation on opacity {
-                                loops: Animation.Infinite
-                                running: statusBar.visible
-                                NumberAnimation { to: 0.25; duration: 650; easing.type: Easing.InOutSine }
-                                NumberAnimation { to: 1.0; duration: 650; easing.type: Easing.InOutSine }
-                            }
+                            pulsing: statusBar.visible
+                            stepped: config.experimentalSteppedPulse
+                            low: 0.25
+                            halfPeriod: 650
                         }
 
                         Label {
@@ -471,16 +479,11 @@ Window {
                             elide: Text.ElideRight
                             color: appTheme.textDim
                             font.pixelSize: Math.round(11 * win.s)
-                            text: win.st === "waiting" ? (agent.requestKind === "form" ? qsTr("opencode asks: %1 (answer it in opencode, or cancel)").arg(agent.detail)
-                                                                           : (agent.detail || qsTr("Permission needed")))
+                            text: win.st === "waiting" ? qsTr("Waiting for your answer: %1").arg(agent.detail)
                                                        : (agent.detail ? agent.detail + "…" : qsTr("Working…"))
                         }
 
-                        PillButton { theme: appTheme; s: win.s; visible: win.st === "waiting" && agent.requestKind !== "form"; text: qsTr("Allow");  onClicked: client.answerPermission(agent.permissionId, "once") }
-                        PillButton { theme: appTheme; s: win.s; visible: win.st === "waiting" && agent.requestKind !== "form"; text: qsTr("Always"); onClicked: client.answerPermission(agent.permissionId, "always") }
-                        PillButton { theme: appTheme; s: win.s; visible: win.st === "waiting" && agent.requestKind !== "form"; text: qsTr("Deny");   tint: appTheme.danger; onClicked: client.answerPermission(agent.permissionId, "reject") }
-                        PillButton { theme: appTheme; s: win.s; visible: win.st === "waiting" && agent.requestKind === "form"; text: qsTr("Cancel question"); onClicked: client.cancelForm(agent.permissionId) }
-                        PillButton { theme: appTheme; s: win.s; visible: win.st !== "waiting"; text: qsTr("Stop"); glyph: "■"; tint: appTheme.textDim; onClicked: client.abort() }
+                        PillButton { theme: appTheme; s: win.s; text: qsTr("Stop"); glyph: "■"; tint: appTheme.textDim; onClicked: client.abort() }
                     }
                 }
 

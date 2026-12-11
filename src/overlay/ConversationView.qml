@@ -8,6 +8,7 @@ ListView {
     id: view
     property var theme
     property real s: 1.0
+    property bool steppedPulse: false      // experimental: see PulseDot.qml
     property bool stickToBottom: true
     property real scrollYBeforeModelReset: 0
     property bool restoringScrollAfterModelReset: false
@@ -304,19 +305,17 @@ ListView {
                                 anchors.leftMargin: Math.round(6 * view.s)
                                 spacing: Math.round(6 * view.s)
 
-                                Rectangle {
+                                PulseDot {
                                     anchors.verticalCenter: parent.verticalCenter
                                     width: Math.round(6 * view.s)
                                     height: width
                                     radius: width / 2
                                     color: view.theme.accent
                                     visible: reason.live
-                                    SequentialAnimation on opacity {
-                                        loops: Animation.Infinite
-                                        running: reason.live
-                                        NumberAnimation { to: 0.2; duration: 600; easing.type: Easing.InOutSine }
-                                        NumberAnimation { to: 1.0; duration: 600; easing.type: Easing.InOutSine }
-                                    }
+                                    pulsing: reason.live
+                                    stepped: view.steppedPulse
+                                    low: 0.2
+                                    halfPeriod: 600
                                 }
                                 Label {
                                     anchors.verticalCenter: parent.verticalCenter
@@ -337,34 +336,42 @@ ListView {
                             TapHandler { onTapped: reason.open = !reason.open }
                         }
 
-                        Rectangle {
+                        // Exists only while the reasoning is open (a closed one used to lay out and parse all its Markdown).
+                        Loader {
+                            active: reason.open
                             visible: reason.open
                             width: parent.width
-                            height: visible ? Math.min(reasonText.implicitHeight, Math.round(160 * view.s)) + Math.round(14 * view.s) : 0
-                            radius: Math.round(10 * view.s * config.radiusScale)
-                            color: Qt.rgba(view.theme.text.r, view.theme.text.g, view.theme.text.b, 0.04)
-                            border.width: 1
-                            border.color: view.theme.border
-                            clip: true
+                            height: item ? item.height : 0
+                            sourceComponent: Component {
+                                Rectangle {
+                                    width: parent ? parent.width : 0
+                                    height: Math.min(reasonText.implicitHeight, Math.round(160 * view.s)) + Math.round(14 * view.s)
+                                    radius: Math.round(10 * view.s * config.radiusScale)
+                                    color: Qt.rgba(view.theme.text.r, view.theme.text.g, view.theme.text.b, 0.04)
+                                    border.width: 1
+                                    border.color: view.theme.border
+                                    clip: true
 
-                            Flickable {
-                                anchors.fill: parent
-                                anchors.margins: Math.round(7 * view.s)
-                                contentHeight: reasonText.implicitHeight
-                                clip: true
-                                boundsBehavior: Flickable.StopAtBounds
-                                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                                    Flickable {
+                                        anchors.fill: parent
+                                        anchors.margins: Math.round(7 * view.s)
+                                        contentHeight: reasonText.implicitHeight
+                                        clip: true
+                                        boundsBehavior: Flickable.StopAtBounds
+                                        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-                                SelectableText {
-                                    id: reasonText
-                                    width: parent.width - Math.round(8 * view.s)
-                                    theme: view.theme
-                                    text: model.text
-                                    textFormat: TextEdit.MarkdownText
-                                    wrapMode: Text.Wrap
-                                    color: view.theme.textDim
-                                    font.italic: true
-                                    font.pixelSize: Math.round(11.5 * view.s)
+                                        SelectableText {
+                                            id: reasonText
+                                            width: parent.width - Math.round(8 * view.s)
+                                            theme: view.theme
+                                            text: model.text
+                                            textFormat: TextEdit.MarkdownText
+                                            wrapMode: Text.Wrap
+                                            color: view.theme.textDim
+                                            font.italic: true
+                                            font.pixelSize: Math.round(11.5 * view.s)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -437,36 +444,46 @@ ListView {
                             font.pixelSize: Math.round(10 * view.s)
                             color: view.theme.textDim
                         }
-                        Rectangle {                   // full input / output, capped in height and scrollable
-                            visible: toolCard.open
+                        // Full input / output, capped in height and scrollable. It exists ONLY while the card is open: a closed
+                        // card used to keep a TextEdit that laid out the whole output (often hundreds of KB) for every tool row,
+                        // which was the bulk of the memory and CPU of a long session.
+                        Loader {
+                            active: toolCard.open
+                            visible: toolCard.open      // a hidden item takes no Column spacing (same layout as before)
                             width: parent.width
-                            height: visible ? Math.min(toolFull.implicitHeight, Math.round(260 * view.s)) + Math.round(12 * view.s) : 0
-                            radius: Math.round(7 * view.s * config.radiusScale)
-                            color: Qt.rgba(view.theme.text.r, view.theme.text.g, view.theme.text.b, 0.05)
-                            border.width: 1
-                            border.color: view.theme.border
-                            clip: true
+                            height: item ? item.height : 0
+                            sourceComponent: Component {
+                                Rectangle {
+                                    width: parent ? parent.width : 0
+                                    height: Math.min(toolFull.implicitHeight, Math.round(260 * view.s)) + Math.round(12 * view.s)
+                                    radius: Math.round(7 * view.s * config.radiusScale)
+                                    color: Qt.rgba(view.theme.text.r, view.theme.text.g, view.theme.text.b, 0.05)
+                                    border.width: 1
+                                    border.color: view.theme.border
+                                    clip: true
 
-                            Flickable {
-                                anchors.fill: parent
-                                anchors.margins: Math.round(6 * view.s)
-                                contentWidth: width
-                                contentHeight: toolFull.implicitHeight
-                                clip: true
-                                boundsBehavior: Flickable.StopAtBounds
-                                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                                    Flickable {
+                                        anchors.fill: parent
+                                        anchors.margins: Math.round(6 * view.s)
+                                        contentWidth: width
+                                        contentHeight: toolFull.implicitHeight
+                                        clip: true
+                                        boundsBehavior: Flickable.StopAtBounds
+                                        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-                                TextEdit {
-                                    id: toolFull
-                                    width: parent.width - Math.round(8 * view.s)
-                                    text: model.text
-                                    readOnly: true
-                                    selectByMouse: true
-                                    wrapMode: TextEdit.Wrap
-                                    textFormat: TextEdit.PlainText
-                                    font.family: view.theme.codeFamily
-                                    font.pixelSize: Math.round(10.5 * view.s)
-                                    color: view.theme.text
+                                        TextEdit {
+                                            id: toolFull
+                                            width: parent.width - Math.round(8 * view.s)
+                                            text: model.text
+                                            readOnly: true
+                                            selectByMouse: true
+                                            wrapMode: TextEdit.Wrap
+                                            textFormat: TextEdit.PlainText
+                                            font.family: view.theme.codeFamily
+                                            font.pixelSize: Math.round(10.5 * view.s)
+                                            color: view.theme.text
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -495,7 +512,7 @@ ListView {
                         spacing: Math.round(2 * view.s)
 
                         Label {
-                            text: model.requestKind === "form" ? qsTr("Question") : qsTr("Permission")
+                            text: model.requestKind === "permission" ? qsTr("Permission") : qsTr("Question")
                             font.pixelSize: Math.round(11 * view.s)
                             font.bold: true
                             color: view.theme.accent
@@ -506,6 +523,14 @@ ListView {
                             text: model.text
                             wrapMode: Text.Wrap
                             font.pixelSize: Math.round(11 * view.s)
+                            color: view.theme.text
+                        }
+                        Label {
+                            visible: model.detail !== "" && model.requestKind === "question"
+                            width: parent.width
+                            text: qsTr("Answer: %1").arg(model.detail)
+                            wrapMode: Text.Wrap
+                            font.pixelSize: Math.round(10 * view.s)
                             color: view.theme.text
                         }
                         Label {
@@ -589,25 +614,33 @@ ListView {
                                 color: view.theme.textDim
                             }
 
-                            Flickable {                 // expanded: the whole summary, scrollable, capped in height
-                                id: summaryFlick
+                            // Exists only while expanded: the summary is laid out and parsed as Markdown only when it is read.
+                            Loader {
+                                active: compact.open
                                 visible: compact.open
                                 width: parent.width
-                                height: visible ? Math.min(summaryText.implicitHeight, Math.round(260 * view.s)) : 0
-                                contentWidth: width
-                                contentHeight: summaryText.implicitHeight
-                                clip: true
-                                boundsBehavior: Flickable.StopAtBounds
-                                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                                height: item ? item.height : 0
+                                sourceComponent: Component {
+                                    Flickable {                 // expanded: the whole summary, scrollable, capped in height
+                                        id: summaryFlick
+                                        width: parent ? parent.width : 0
+                                        height: Math.min(summaryText.implicitHeight, Math.round(260 * view.s))
+                                        contentWidth: width
+                                        contentHeight: summaryText.implicitHeight
+                                        clip: true
+                                        boundsBehavior: Flickable.StopAtBounds
+                                        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-                                MessageText {
-                                    id: summaryText
-                                    width: summaryFlick.width - Math.round(8 * view.s)
-                                    text: model.text
-                                    theme: view.theme
-                                    s: view.s
-                                    scrollView: view
-                                    onLinkActivated: (link) => Qt.openUrlExternally(link)
+                                        MessageText {
+                                            id: summaryText
+                                            width: summaryFlick.width - Math.round(8 * view.s)
+                                            text: model.text
+                                            theme: view.theme
+                                            s: view.s
+                                            scrollView: view
+                                            onLinkActivated: (link) => Qt.openUrlExternally(link)
+                                        }
+                                    }
                                 }
                             }
                         }

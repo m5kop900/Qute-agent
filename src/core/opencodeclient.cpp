@@ -101,7 +101,11 @@ void OpenCodeClient::heartbeat()
         }
         // The server answers, but its event stream may have stalled (no event for 30 s): a silent stream leaves a
         // running turn or a compaction waiting forever. Subscribe again.
-        if (m_events && QDateTime::currentMSecsSinceEpoch() - m_lastEventMs > 30000)
+        // Silence is normal while nothing is happening, so only a turn or a compaction that is waiting for events
+        // counts as a stall. Re-subscribing an idle stream every 30 s made every re-subscribe emit server.connected,
+        // which refetches the history, the session and the whole catalog for nothing.
+        if (m_events && (m_turnActive || m_compactPending)
+            && QDateTime::currentMSecsSinceEpoch() - m_lastEventMs > 30000)
             openEventStream();
     });
 }
@@ -354,6 +358,7 @@ void OpenCodeClient::resetSessionState()
     m_roles.clear();
     m_childSessions.clear();
     m_requestSession.clear();
+    m_compactPending = false;
     m_turnActive = false;
     emit responseTextChanged();
 }
@@ -466,6 +471,8 @@ void OpenCodeClient::compactSession()
         emit requestFailed(tr("No active session to compact."));
         return;
     }
+    m_compactPending = true;
+    m_lastEventMs = QDateTime::currentMSecsSinceEpoch();
     if (isV2()) {
         // Verified against opencode 2: 200 and a "compaction" entry is queued for the session.
         postCommand(QStringLiteral("/api/session/%1/compact").arg(m_sessionId), QJsonObject{}, tr("Compacting"), {});
@@ -489,6 +496,7 @@ void OpenCodeClient::openEventStream()
         m_events->deleteLater();
     }
     m_parser.reset();
+    m_lastEventMs = QDateTime::currentMSecsSinceEpoch();            // a fresh subscription restarts the silence clock
     QNetworkRequest req = makeRequest(isV2() ? QStringLiteral("/api/event") : QStringLiteral("/event"));
     req.setRawHeader("Accept", "text/event-stream");
     req.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
@@ -534,8 +542,37 @@ static QString sessionOf(const QJsonObject &p)
     return s;
 }
 
-void OpenCodeClient::handleBusEvent(const QString &type, const QJsonObject &p)
+QString OpenCodeClient::normalizeEventType(const QString &type)
 {
+    // "question.v2.asked" -> "question.asked", "permission.v2.replied" -> "permission.replied"
+    QString t = type;
+    t.replace(QLatin1String(".v2."), QLatin1String("."));
+    return t;
+}
+
+OpenCodeClient::ApiError OpenCodeClient::parseApiError(const QByteArray &body)
+{
+    const QJsonObject o = QJsonDocument::fromJson(body).object();
+    ApiError e;
+    e.tag = o.value("_tag").toString();
+    e.message = o.value("message").toString();
+    if (e.message.isEmpty())
+        e.message = o.value("error").toString();
+    return e;
+}
+
+bool OpenCodeClient::isSettledError(int httpStatus, const ApiError &e)
+{
+    // The server no longer has this request pending: another client answered it, it was cancelled, the turn was
+    // interrupted, or the server restarted (pending requests are not persisted).
+    return httpStatus == 409 || e.tag == QLatin1String("FormAlreadySettledError")
+           || e.tag == QLatin1String("FormNotFoundError") || e.tag == QLatin1String("QuestionNotFoundError")
+           || e.tag == QLatin1String("PermissionNotFoundError");
+}
+
+void OpenCodeClient::handleBusEvent(const QString &rawType, const QJsonObject &p)
+{
+    const QString type = normalizeEventType(rawType);
     if (type == QLatin1String("server.connected")) {
         setConnected(true);
         emit serverEvent(type, p);            // SessionStore reconciles the history on every (re)connect
@@ -559,12 +596,19 @@ void OpenCodeClient::handleBusEvent(const QString &type, const QJsonObject &p)
         return;                                                     // another session's event
 
     if (type == QLatin1String("permission.asked") || type == QLatin1String("permission.updated")
-        || type == QLatin1String("form.created")) {
+        || type == QLatin1String("question.asked") || type == QLatin1String("form.created")) {
         QString id = p.value("id").toString();
         if (id.isEmpty()) id = p.value("requestID").toString();
         if (id.isEmpty()) id = p.value("formID").toString();
         if (!id.isEmpty())
             m_requestSession.insert(id, sid.isEmpty() ? m_sessionId : sid);
+    } else if (type == QLatin1String("permission.replied") || type == QLatin1String("question.replied")
+               || type == QLatin1String("question.rejected") || type == QLatin1String("form.replied")
+               || type == QLatin1String("form.cancelled")) {
+        QString id = p.value("id").toString();
+        if (id.isEmpty()) id = p.value("requestID").toString();
+        if (id.isEmpty()) id = p.value("formID").toString();
+        m_requestSession.remove(id);
     }
     setConnected(true);                                             // any event proves the stream is alive
 
@@ -604,6 +648,8 @@ void OpenCodeClient::handleBusEvent(const QString &type, const QJsonObject &p)
             m_partText.insert(key, p.value("text").toString());   // authoritative full block
         rebuildResponse();
     }
+    if (type == QLatin1String("session.compaction.ended") || type == QLatin1String("session.compaction.failed"))
+        m_compactPending = false;
     emit serverEvent(type, p);
 
     const QString status = p.value("status").toObject().value("type").toString();
@@ -914,50 +960,148 @@ void OpenCodeClient::abort()
                 QJsonObject{}, tr("Stopping"), [this] { turnEnded(true); });
 }
 
-void OpenCodeClient::answerPermission(const QString &permissionId, const QString &response)
+QStringList OpenCodeClient::interactionSessions() const
 {
-    if (m_sessionId.isEmpty() || permissionId.isEmpty())
+    QStringList out;
+    if (!m_sessionId.isEmpty())
+        out << m_sessionId;
+    for (const QString &c : m_childSessions)
+        out << c;
+    return out;
+}
+
+// Sends one reply to a pending request and reports the outcome in ONE place (interactionResult), so the UI never
+// has to guess. `attempts` are alternative request shapes tried in order when the server rejects the first:
+//  - HTTP 400 with an unknown body dialect (the permission reply body changed between OpenCode 2 builds), or
+//  - HTTP 404/405 WITHOUT an error tag, i.e. the route itself does not exist on this build.
+// A 400 that carries a valid error tag (FormInvalidAnswerError) is the user's answer being wrong, not a dialect problem:
+// it is reported and the request stays pending.
+void OpenCodeClient::sendInteractionReply(const QString &kind, const QString &sessionId, const QString &id,
+                                          const QList<Attempt> &attempts, const QString &doneEvent,
+                                          const QJsonObject &doneProps, int attempt)
+{
+    if (attempt >= attempts.size())
         return;
-    // The request may come from a sub-agent's child session: answer in the session that asked.
-    const QString session = m_requestSession.value(permissionId, m_sessionId);
-    QString path;
-    QJsonObject body;
-    if (isV2()) {
-        // OpenCode 2: POST /api/session/{sid}/permission/{requestID}/reply  {"decision": once|always|reject}
-        path = QStringLiteral("/api/session/%1/permission/%2/reply").arg(session, permissionId);
-        body.insert("decision", response);
-    } else {
-        path = QStringLiteral("/session/%1/permissions/%2").arg(session, permissionId);
-        body.insert("response", response);
-    }
-    QNetworkReply *r = m_nam->post(makeRequest(path), QJsonDocument(body).toJson(QJsonDocument::Compact));
-    connect(r, &QNetworkReply::finished, this, [this, r, permissionId] {
+    const Attempt &a = attempts.at(attempt);
+    const QNetworkRequest req = makeRequest(a.path);
+    QNetworkReply *r = a.method == QLatin1String("POST") ? m_nam->post(req, a.body)
+                                                          : m_nam->sendCustomRequest(req, a.method.toUtf8(), a.body);
+    connect(r, &QNetworkReply::finished, this, [this, r, kind, sessionId, id, attempts, doneEvent, doneProps, attempt] {
         r->deleteLater();
-        if (r->error() != QNetworkReply::NoError) {
-            setError(tr("Permission reply failed: %1 %2").arg(r->errorString(), QString::fromUtf8(r->readAll().left(200))));
+        const int status = r->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray body = r->readAll();
+        if (r->error() == QNetworkReply::NoError) {
+            QJsonObject props = doneProps;
+            props.insert("id", id);
+            props.insert("requestID", id);
+            props.insert("sessionID", sessionId);
+            m_requestSession.remove(id);
+            emit serverEvent(doneEvent, props);
+            emit interactionResult(id, kind, true, false, QString());
             return;
         }
-        // Do not rely on the stream alone: leave the "waiting" state as soon as the server accepted the answer.
-        emit serverEvent(QStringLiteral("permission.replied"), QJsonObject{{"id", permissionId}, {"sessionID", m_sessionId}});
-        m_requestSession.remove(permissionId);
+        const ApiError err = parseApiError(body);
+        if (isSettledError(status, err)) {
+            QJsonObject props = doneProps;
+            props.insert("id", id);
+            props.insert("requestID", id);
+            props.insert("sessionID", sessionId);
+            props.insert("settled", true);
+            m_requestSession.remove(id);
+            emit serverEvent(doneEvent, props);
+            emit interactionResult(id, kind, false, true, err.message);
+            return;
+        }
+        const bool dialect = (status == 400 && err.tag.isEmpty()) || ((status == 404 || status == 405) && err.tag.isEmpty());
+        if (dialect && attempt + 1 < attempts.size()) {
+            sendInteractionReply(kind, sessionId, id, attempts, doneEvent, doneProps, attempt + 1);
+            return;
+        }
+        QString msg = err.message;
+        if (msg.isEmpty())
+            msg = status > 0 ? tr("%1 (HTTP %2)").arg(r->errorString()).arg(status) : r->errorString();
+        emit interactionResult(id, kind, false, false, msg);
     });
+}
+
+void OpenCodeClient::replyPermission(const QString &sessionId, const QString &id, const QString &decision)
+{
+    if (sessionId.isEmpty() || id.isEmpty())
+        return;
+    QList<Attempt> attempts;
+    const auto body = [](const char *key, const QString &v) {
+        return QJsonDocument(QJsonObject{{QLatin1String(key), v}}).toJson(QJsonDocument::Compact);
+    };
+    if (isV2()) {
+        // The V2 reference documents {reply, message?}; the first V2 builds (and this project's notes) used {decision}.
+        const QString path = QStringLiteral("/api/session/%1/permission/%2/reply").arg(sessionId, id);
+        attempts << Attempt{QStringLiteral("POST"), path, body("reply", decision)}
+                 << Attempt{QStringLiteral("POST"), path, body("decision", decision)};
+    } else {
+        attempts << Attempt{QStringLiteral("POST"), QStringLiteral("/session/%1/permissions/%2").arg(sessionId, id),
+                            body("response", decision)};
+    }
+    sendInteractionReply(QStringLiteral("permission"), sessionId, id, attempts, QStringLiteral("permission.replied"),
+                         QJsonObject{{"reply", decision}});
+}
+
+void OpenCodeClient::answerPermission(const QString &permissionId, const QString &response)
+{
+    if (permissionId.isEmpty())
+        return;
+    // The request may come from a sub-agent's child session: answer in the session that asked.
+    replyPermission(m_requestSession.value(permissionId, m_sessionId), permissionId, response);
+}
+
+void OpenCodeClient::answerQuestion(const QString &sessionId, const QString &id, const QJsonArray &answers)
+{
+    if (sessionId.isEmpty() || id.isEmpty())
+        return;
+    const QByteArray body = QJsonDocument(QJsonObject{{"answers", answers}}).toJson(QJsonDocument::Compact);
+    const QString path = isV2() ? QStringLiteral("/api/session/%1/question/%2/reply").arg(sessionId, id)
+                                : QStringLiteral("/question/%1/reply").arg(id);
+    sendInteractionReply(QStringLiteral("question"), sessionId, id, {Attempt{QStringLiteral("POST"), path, body}},
+                         QStringLiteral("question.replied"), QJsonObject{{"answers", answers}});
+}
+
+void OpenCodeClient::rejectQuestion(const QString &sessionId, const QString &id)
+{
+    if (sessionId.isEmpty() || id.isEmpty())
+        return;
+    const QString path = isV2() ? QStringLiteral("/api/session/%1/question/%2/reject").arg(sessionId, id)
+                                : QStringLiteral("/question/%1/reject").arg(id);
+    sendInteractionReply(QStringLiteral("question"), sessionId, id, {Attempt{QStringLiteral("POST"), path, "{}"}},
+                         QStringLiteral("question.rejected"), {});
+}
+
+void OpenCodeClient::answerForm(const QString &sessionId, const QString &id, const QJsonObject &answer)
+{
+    if (!isV2() || sessionId.isEmpty() || id.isEmpty())
+        return;
+    const QByteArray body = QJsonDocument(QJsonObject{{"answer", answer}}).toJson(QJsonDocument::Compact);
+    sendInteractionReply(QStringLiteral("form"), sessionId, id,
+                         {Attempt{QStringLiteral("POST"), QStringLiteral("/api/session/%1/form/%2/reply").arg(sessionId, id), body}},
+                         QStringLiteral("form.replied"), QJsonObject{{"answer", answer}});
+}
+
+void OpenCodeClient::cancelForm(const QString &sessionId, const QString &id)
+{
+    if (!isV2() || sessionId.isEmpty() || id.isEmpty())
+        return;
+    // Documented route: POST .../form/{id}/cancel. Earlier Qute builds sent DELETE .../form/{id}; kept as the
+    // fallback for servers that do not know the /cancel route.
+    const QString base = QStringLiteral("/api/session/%1/form/%2").arg(sessionId, id);
+    sendInteractionReply(QStringLiteral("form"), sessionId, id,
+                         {Attempt{QStringLiteral("POST"), base + QStringLiteral("/cancel"), "{}"},
+                          Attempt{QStringLiteral("DELETE"), base, QByteArray()}},
+                         QStringLiteral("form.cancelled"), {});
 }
 
 void OpenCodeClient::cancelForm(const QString &formId)
 {
-    if (!isV2() || m_sessionId.isEmpty() || formId.isEmpty())
+    if (formId.isEmpty())
         return;
-    const QString session = m_requestSession.value(formId, m_sessionId);
-    QNetworkReply *r = m_nam->deleteResource(makeRequest(QStringLiteral("/api/session/%1/form/%2").arg(session, formId)));
-    connect(r, &QNetworkReply::finished, this, [this, r, formId] {
-        r->deleteLater();
-        if (r->error() != QNetworkReply::NoError) {
-            setError(tr("Cancelling the question failed: %1").arg(r->errorString()));
-            return;
-        }
-        emit serverEvent(QStringLiteral("form.cancelled"), QJsonObject{{"id", formId}, {"sessionID", m_sessionId}});
-        m_requestSession.remove(formId);
-    });
+    cancelForm(m_requestSession.value(formId, m_sessionId), formId);
 }
 
 void OpenCodeClient::selectAgent(const QString &agent)

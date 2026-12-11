@@ -85,6 +85,8 @@ SessionStore::SessionStore(OpenCodeClient *client, AppConfig *config, OpenCodeCa
       m_conversation(new ConversationModel(this))
 {
     m_workDir = config ? config->workDir() : QString();
+    if (config)
+        m_conversation->setSmoothStreaming(config->smoothStreaming());
 
     if (m_client) {
         connect(m_client, &OpenCodeClient::serverEvent, this, &SessionStore::onEvent);
@@ -114,6 +116,7 @@ SessionStore::SessionStore(OpenCodeClient *client, AppConfig *config, OpenCodeCa
     }
     if (m_config) {
         connect(m_config, &AppConfig::changed, this, [this] {
+            m_conversation->setSmoothStreaming(m_config->smoothStreaming());
             if (m_workDir != m_config->workDir()) {
                 m_workDir = m_config->workDir();
                 emit workDirChanged();

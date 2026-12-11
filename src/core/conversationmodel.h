@@ -3,6 +3,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QString>
+#include <QTimer>
 #include <QStringList>
 
 // Ordered conversation items for the overlay (F0.1). Pure projection: it knows NOTHING about
@@ -78,10 +79,20 @@ public:
 signals:
     void countChanged();
 
+public:
+    // true: notify per delta (smoothest). false: coalesce (see touchDeferred).
+    void setSmoothStreaming(bool smooth);
+    bool smoothStreaming() const { return m_smooth; }
+
 private:
     int indexOf(const QString &kind, const QString &id) const;
-    int upsert(const Item &item);                  // insert or merge; returns the row
+    int upsert(const Item &item, bool touchExisting = true);   // insert or merge; returns the row
     void touch(int row);
+    // Streamed deltas arrive far faster than anything can usefully be drawn, and every notification makes the delegate
+    // re-parse and re-lay-out the whole text. The text itself is stored at once (data() is always current); only the
+    // change notification is coalesced, and it is flushed before any structural change and when a block ends.
+    void touchDeferred(int row);
+    void flushPending();
     void setStreaming(int row, bool streaming);
     void appendNotice(const QString &text);
     static QString roleOf(const QJsonObject &message);
@@ -96,4 +107,7 @@ private:
 
     QList<Item> m_items;
     int m_userPromptSeq = 0;
+    QTimer m_flushTimer;
+    bool m_smooth = false;
+    int m_pendingRow = -1;
 };

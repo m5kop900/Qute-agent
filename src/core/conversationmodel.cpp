@@ -27,7 +27,12 @@ static QString normalizedToolStatus(const QString &s)
     return s.isEmpty() ? QStringLiteral("running") : s;
 }
 
-ConversationModel::ConversationModel(QObject *parent) : QAbstractListModel(parent) {}
+ConversationModel::ConversationModel(QObject *parent) : QAbstractListModel(parent)
+{
+    m_flushTimer.setSingleShot(true);
+    m_flushTimer.setInterval(33);                       // ~30 text updates per second at most while streaming
+    connect(&m_flushTimer, &QTimer::timeout, this, &ConversationModel::flushPending);
+}
 
 int ConversationModel::rowCount(const QModelIndex &parent) const
 {
@@ -71,10 +76,46 @@ int ConversationModel::indexOf(const QString &kind, const QString &id) const
     return -1;
 }
 
+void ConversationModel::setSmoothStreaming(bool smooth)
+{
+    if (m_smooth == smooth)
+        return;
+    m_smooth = smooth;
+    flushPending();                                     // never leave a notification behind when the mode changes
+}
+
+void ConversationModel::touchDeferred(int row)
+{
+    if (row < 0 || row >= m_items.size())
+        return;
+    if (m_smooth) {                                     // smooth mode: notify at once, as before
+        touch(row);
+        return;
+    }
+    if (m_pendingRow >= 0 && m_pendingRow != row)
+        flushPending();                                 // another row started streaming: never drop a notification
+    m_pendingRow = row;
+    if (!m_flushTimer.isActive())
+        m_flushTimer.start();
+}
+
+void ConversationModel::flushPending()
+{
+    m_flushTimer.stop();
+    const int row = m_pendingRow;
+    m_pendingRow = -1;
+    if (row >= 0 && row < m_items.size()) {
+        const QModelIndex idx = index(row);
+        emit dataChanged(idx, idx, {KindRole, TextRole, NameRole, StatusRole, RequestKindRole, DetailRole, StreamingRole});
+    }
+}
+
 void ConversationModel::touch(int row)
 {
     if (row < 0 || row >= m_items.size())
         return;
+    if (m_pendingRow == row)
+        flushPending();                                 // this notification covers the pending one
     const QModelIndex idx = index(row);
     emit dataChanged(idx, idx, {KindRole, TextRole, NameRole, StatusRole, RequestKindRole, DetailRole, StreamingRole});
 }
@@ -96,7 +137,7 @@ int ConversationModel::countServerRows() const
     return n;
 }
 
-int ConversationModel::upsert(const Item &item)
+int ConversationModel::upsert(const Item &item, bool touchExisting)
 {
     const int existing = indexOf(item.kind, item.id);
     if (existing >= 0) {
@@ -107,9 +148,11 @@ int ConversationModel::upsert(const Item &item)
         if (!item.status.isEmpty())      cur.status = item.status;
         if (!item.requestKind.isEmpty()) cur.requestKind = item.requestKind;
         if (!item.detail.isEmpty())      cur.detail = item.detail;
-        touch(existing);
+        if (touchExisting)
+            touch(existing);
         return existing;
     }
+    flushPending();
     const int row = m_items.size();
     beginInsertRows({}, row, row);
     Item fresh = item;
@@ -267,6 +310,7 @@ void ConversationModel::clearRetryNotice()
     const int row = indexOf(QStringLiteral("notice"), QStringLiteral("notice:retry"));
     if (row < 0)
         return;
+    flushPending();
     beginRemoveRows(QModelIndex(), row, row);
     m_items.removeAt(row);
     endRemoveRows();
@@ -277,6 +321,7 @@ void ConversationModel::clear()
 {
     if (m_items.isEmpty())
         return;
+    flushPending();
     beginResetModel();
     m_items.clear();
     endResetModel();
@@ -295,10 +340,10 @@ void ConversationModel::applyEvent(const QString &type, const QJsonObject &p)
         Item it;
         it.kind = QStringLiteral("assistant-text");
         it.id = id;
-        const int row = upsert(it);
+        const int row = upsert(it, false);          // an event of this kind merges nothing into an existing row
         if (type == QLatin1String("session.text.delta")) {
             m_items[row].text += p.value("delta").toString();
-            touch(row);
+            touchDeferred(row);
             setStreaming(row, true);
         } else if (type == QLatin1String("session.text.ended")) {
             if (p.contains(QStringLiteral("text")))
@@ -319,10 +364,10 @@ void ConversationModel::applyEvent(const QString &type, const QJsonObject &p)
         Item it;
         it.kind = QStringLiteral("reasoning");
         it.id = id;
-        const int row = upsert(it);
+        const int row = upsert(it, false);          // an event of this kind merges nothing into an existing row
         if (type == QLatin1String("session.reasoning.delta")) {
             m_items[row].text += p.value("delta").toString();
-            touch(row);
+            touchDeferred(row);
             setStreaming(row, true);
         } else if (type == QLatin1String("session.reasoning.ended")) {
             if (p.contains(QStringLiteral("text")))
@@ -392,15 +437,48 @@ void ConversationModel::applyEvent(const QString &type, const QJsonObject &p)
         upsert(it);
         return;
     }
+    if (type == QLatin1String("question.asked") || type == QLatin1String("question.v2.asked")) {
+        // Question.Request {id, sessionID, questions:[{question, header, options[], multiple?, custom?}], tool?}
+        QStringList lines;
+        for (const QJsonValue &v : p.value("questions").toArray()) {
+            const QJsonObject q = v.toObject();
+            const QString h = q.value("header").toString();
+            const QString t = q.value("question").toString();
+            lines << (h.isEmpty() ? t : (t.isEmpty() ? h : h + QStringLiteral(": ") + t));
+        }
+        Item it;
+        it.kind = QStringLiteral("request");
+        it.id = QStringLiteral("req:%1").arg(firstString(p, {"id", "requestID"}));
+        it.text = lines.isEmpty() ? QStringLiteral("opencode asks a question") : lines.join(QLatin1Char('\n'));
+        it.name = QStringLiteral("question");
+        it.status = QStringLiteral("pending");
+        it.requestKind = QStringLiteral("question");
+        upsert(it);
+        return;
+    }
     if (type == QLatin1String("permission.replied") || type == QLatin1String("form.replied")
-        || type == QLatin1String("form.cancelled")) {
+        || type == QLatin1String("form.cancelled") || type == QLatin1String("question.replied")
+        || type == QLatin1String("question.rejected") || type == QLatin1String("question.v2.replied")
+        || type == QLatin1String("question.v2.rejected")) {
         const QString id = firstString(p, {"id", "requestID", "formID"});
         if (!id.isEmpty() && indexOf(QStringLiteral("request"), QStringLiteral("req:%1").arg(id)) >= 0) {
             Item it;
             it.kind = QStringLiteral("request");
             it.id = QStringLiteral("req:%1").arg(id);
-            it.status = type == QLatin1String("form.cancelled") ? QStringLiteral("cancelled")
-                                                                : QStringLiteral("answered");
+            const bool dropped = type.endsWith(QLatin1String(".cancelled")) || type.endsWith(QLatin1String(".rejected"));
+            it.status = dropped ? QStringLiteral("cancelled") : QStringLiteral("answered");
+            if (p.value("settled").toBool())
+                it.status = QStringLiteral("answered elsewhere");
+            // Show what was answered: each question's picks joined with ", ", questions separated by "; ".
+            QStringList parts;
+            for (const QJsonValue &a : p.value("answers").toArray()) {
+                QStringList picks;
+                for (const QJsonValue &v : a.toArray())
+                    picks << v.toString();
+                parts << picks.join(QStringLiteral(", "));
+            }
+            if (!parts.isEmpty())
+                it.detail = parts.join(QStringLiteral("; "));
             upsert(it);
         }
         return;
@@ -672,6 +750,7 @@ void ConversationModel::applyMessages(const QJsonArray &asc)
         prefixKept = m_items.at(i).kind == out.at(i).kind && m_items.at(i).id == out.at(i).id;
 
     if (!prefixKept) {
+        flushPending();
         beginResetModel();
         m_items = out;
         endResetModel();
@@ -690,6 +769,7 @@ void ConversationModel::applyMessages(const QJsonArray &asc)
     if (out.size() > m_items.size()) {
         const int first = m_items.size();
         const int last = out.size() - 1;
+        flushPending();
         beginInsertRows({}, first, last);
         for (int i = first; i <= last; ++i)
             m_items.append(out.at(i));

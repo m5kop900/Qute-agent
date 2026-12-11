@@ -72,6 +72,68 @@ private slots:
         QVERIFY(!m.items().first().streaming);
     }
 
+    // ---- streaming notifications: coalesced (light) vs immediate (smooth) --------------------------------------------
+    static QJsonObject block(const QString &delta = {})
+    {
+        QJsonObject o{{"assistantMessageID", "m1"}, {"ordinal", 0}};
+        if (!delta.isEmpty())
+            o.insert("delta", delta);
+        return o;
+    }
+
+    void lightStreamingCoalescesNotificationsButKeepsTextExact()
+    {
+        ConversationModel m;                                   // light is the default
+        QVERIFY(!m.smoothStreaming());
+        m.applyEvent("session.text.started", block());
+        QSignalSpy changed(&m, &QAbstractItemModel::dataChanged);
+        QString expect;
+        for (int i = 0; i < 100; ++i) {
+            m.applyEvent("session.text.delta", block(QString("w%1 ").arg(i)));
+            expect += QString("w%1 ").arg(i);
+            // the stored text is always current, even when the notification is still pending
+            QCOMPARE(m.data(m.index(0), ConversationModel::TextRole).toString(), expect);
+        }
+        QVERIFY2(changed.count() < 10, qPrintable(QString("got %1 notifications for 100 deltas").arg(changed.count())));
+        QTRY_VERIFY_WITH_TIMEOUT(changed.count() >= 1, 500);   // the pending one is delivered by the timer
+        m.applyEvent("session.text.ended", QJsonObject{{"assistantMessageID", "m1"}, {"ordinal", 0}, {"text", expect}});
+        QCOMPARE(m.data(m.index(0), ConversationModel::StreamingRole).toBool(), false);
+    }
+
+    void smoothStreamingNotifiesEveryDelta()
+    {
+        ConversationModel m;
+        m.setSmoothStreaming(true);
+        m.applyEvent("session.text.started", block());
+        QSignalSpy changed(&m, &QAbstractItemModel::dataChanged);
+        for (int i = 0; i < 50; ++i)
+            m.applyEvent("session.text.delta", block("x"));
+        QCOMPARE(changed.count(), 50);                         // exactly one per delta (no redundant second emission)
+    }
+
+    void pendingNotificationIsFlushedBeforeStructuralChange()
+    {
+        ConversationModel m;
+        m.applyEvent("session.text.started", block());
+        m.applyEvent("session.text.delta", block("hello"));    // notification now pending for row 0
+        QSignalSpy changed(&m, &QAbstractItemModel::dataChanged);
+        QSignalSpy inserted(&m, &QAbstractItemModel::rowsInserted);
+        m.applyEvent("session.error", QJsonObject{{"error", QJsonObject{{"name", "X"}}}});   // appends a notice row
+        QVERIFY(inserted.count() >= 1);
+        QCOMPARE(changed.count(), 1);                          // flushed for row 0 before the insert, not lost
+        QCOMPARE(changed.first().first().value<QModelIndex>().row(), 0);
+    }
+
+    void switchingToSmoothFlushesPending()
+    {
+        ConversationModel m;
+        m.applyEvent("session.text.started", block());
+        m.applyEvent("session.text.delta", block("a"));
+        QSignalSpy changed(&m, &QAbstractItemModel::dataChanged);
+        m.setSmoothStreaming(true);
+        QCOMPARE(changed.count(), 1);
+    }
+
     void reasoningBecomesItsOwnItem()
     {
         ConversationModel m;

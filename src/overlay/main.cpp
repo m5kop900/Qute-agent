@@ -4,6 +4,7 @@
 //   qute settings   open the settings app
 //   qute --daemon   start hidden (autostart)
 #include "agentstate.h"
+#include "interactionstate.h"
 #include "appconfig.h"
 #include "conversationmodel.h"
 #include "opencodecatalog.h"
@@ -131,6 +132,7 @@ int main(int argc, char *argv[])
     OpenCodeCatalog catalog(&client);
     SessionStore store(&client, &config, &catalog);
     AgentState agent;
+    InteractionState interactions(&client);     // permission / question / form requests, answered in the card
     QObject::connect(&client, &OpenCodeClient::serverEvent, &agent, &AgentState::handleEvent);
     QObject::connect(&client, &OpenCodeClient::connectedChanged, &agent, &AgentState::setConnected);
     QObject::connect(&client, &OpenCodeClient::promptSent, &agent, &AgentState::promptSent);
@@ -142,6 +144,7 @@ int main(int argc, char *argv[])
     ctx->setContextProperty(QStringLiteral("packs"), &packs);
     ctx->setContextProperty(QStringLiteral("client"), &client);
     ctx->setContextProperty(QStringLiteral("agent"), &agent);
+    ctx->setContextProperty(QStringLiteral("interactions"), &interactions);
     ctx->setContextProperty(QStringLiteral("store"), &store);
     ctx->setContextProperty(QStringLiteral("conversation"), store.conversation());
     ctx->setContextProperty(QStringLiteral("catalog"), &catalog);

@@ -50,6 +50,11 @@ class AppConfig : public QObject {
     // --- behavior ---
     Q_PROPERTY(bool placeAtCursor READ placeAtCursor WRITE setPlaceAtCursor NOTIFY changed)
     Q_PROPERTY(bool hideOnFocusLoss READ hideOnFocusLoss WRITE setHideOnFocusLoss NOTIFY changed)
+    // true: every streamed token redraws the message at once (smoothest, most CPU). false: redraws are coalesced to ~30/s.
+    Q_PROPERTY(bool smoothStreaming READ smoothStreaming WRITE setSmoothStreaming NOTIFY changed)
+    // EXPERIMENTAL: the activity / thinking dots pulse in ~10 steps a second instead of a continuous animation, so the
+    // window stops redrawing on every display frame while the agent is busy.
+    Q_PROPERTY(bool experimentalSteppedPulse READ experimentalSteppedPulse WRITE setExperimentalSteppedPulse NOTIFY changed)
     // Smart Chatbox Positioning: the chatbox goes around the sprite (any of 4 sides, top-right preferred) and never moves it.
     Q_PROPERTY(bool smartChatboxPositioning READ smartChatboxPositioning WRITE setSmartChatboxPositioning NOTIFY changed)
     Q_PROPERTY(int maxAttachmentSizeMB READ maxAttachmentSizeMB WRITE setMaxAttachmentSizeMB NOTIFY changed) // 0 = no limit (F1.1)
@@ -104,6 +109,8 @@ public:
     bool placeAtCursor() const { return m_placeAtCursor; }
     int maxAttachmentSizeMB() const { return m_maxAttachmentSizeMB; }
     bool hideOnFocusLoss() const { return m_hideOnFocusLoss; }
+    bool smoothStreaming() const { return m_smoothStreaming; }
+    bool experimentalSteppedPulse() const { return m_experimentalSteppedPulse; }
     bool smartChatboxPositioning() const { return m_smartChatboxPositioning; }
     bool autoCompactEnabled() const { return m_autoCompactEnabled; }
     int autoCompactThreshold() const { return m_autoCompactThreshold; }
@@ -158,6 +165,8 @@ public:
     }
     void setPlaceAtCursor(bool v) { assign(m_placeAtCursor, v); }
     void setHideOnFocusLoss(bool v) { assign(m_hideOnFocusLoss, v); }
+    void setSmoothStreaming(bool v) { assign(m_smoothStreaming, v); }
+    void setExperimentalSteppedPulse(bool v) { assign(m_experimentalSteppedPulse, v); }
     void setSmartChatboxPositioning(bool v) { assign(m_smartChatboxPositioning, v); }
     void setAutoCompactEnabled(bool v) { assign(m_autoCompactEnabled, v); }
     void setAutoCompactThreshold(int v) { assign(m_autoCompactThreshold, qBound(50, v, 95)); }
@@ -205,6 +214,8 @@ private:
     QVariantMap m_spriteFps;
     bool m_placeAtCursor = true;
     bool m_hideOnFocusLoss = false;
+    bool m_smoothStreaming = false;     // default: light (coalesced redraws)
+    bool m_experimentalSteppedPulse = false;
     bool m_smartChatboxPositioning = true;
     bool m_autoCompactEnabled = true;
     int m_autoCompactThreshold = 80;

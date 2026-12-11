@@ -32,7 +32,13 @@ public:
     Q_INVOKABLE QStringList variantsOf(const QString &packId) const;
     Q_INVOKABLE QVariantMap stateInfo(const QString &stateName) const;
     // User frame rates, { "<packId>/<state>": fps } (AppConfig::spriteFps). Call before load().
-    Q_INVOKABLE void setFpsOverrides(const QVariantMap &overrides) { m_fpsOverrides = overrides; }
+    Q_INVOKABLE void setFpsOverrides(const QVariantMap &overrides)
+    {
+        if (overrides == m_fpsOverrides)
+            return;
+        m_fpsOverrides = overrides;
+        m_fpsDirty = true;          // the next load() must re-announce: displayFps changed
+    }
 
     // F7.2: user pack folder + validation. validatePack accepts a pack id or a directory path and
     // returns { ok, path, errors: [...], warnings: [...] }.
@@ -52,6 +58,7 @@ private:
     QString m_dir;
     QString m_id;
     QVariantMap m_fpsOverrides;
+    bool m_fpsDirty = true;         // overrides changed since the last announced load()
     QString m_variant;
     QString m_name;
     QJsonObject m_manifest;

@@ -1,5 +1,6 @@
 #pragma once
 #include <QJsonObject>
+#include <QList>
 #include <QObject>
 #include <QSet>
 #include <QString>
@@ -13,8 +14,10 @@
 //   idle     - connected, nothing happening
 //   thinking - model is busy (reasoning / writing text / waiting for the model)
 //   working  - a tool is running (detail = tool name, e.g. "bash", "edit")
-//   waiting  - blocked on the user: a permission request (requestKind "permission") or a question form
-//              (requestKind "form"); permissionId holds the request/form id, detail a human readable text
+//   waiting  - blocked on the user: a permission request (requestKind "permission"), a question (requestKind
+//              "question") or a form (requestKind "form"); permissionId holds the request id, detail a human
+//              readable text. Several requests can be pending at once: the state stays "waiting" until the LAST one
+//              is answered, and permissionId/requestKind/detail then describe the oldest one still open.
 //   done     - just finished a turn (auto-returns to idle after a short time)
 //   error    - session error (auto-returns to idle)
 class AgentState : public QObject {
@@ -47,6 +50,8 @@ private:
     void set(State s, const QString &detail = {});
     void finish();
     void setWaiting(const QString &kind, const QString &id, const QString &detail);
+    void addRequest(const QString &kind, const QString &id, const QString &detail);
+    void resolveRequest(const QString &id);   // empty id: the oldest pending request
     void handleToolEvent(const QString &type, const QJsonObject &p);
 
     static QString firstString(const QJsonObject &o, std::initializer_list<const char *> keys);
@@ -56,6 +61,8 @@ private:
     QString m_detail;
     QString m_permissionId;
     QString m_requestKind;
+    struct PendingRequest { QString kind; QString id; QString detail; };
+    QList<PendingRequest> m_pending;   // requests waiting for the user, oldest first
     QSet<QString> m_tools;     // tool calls currently running (OpenCode 2 reports them one by one)
     QTimer m_settle;     // Done/Error -> Idle
 };

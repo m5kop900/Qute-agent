@@ -192,6 +192,38 @@ ApplicationWindow {
                                     color: theme.textDim
                                     text: qsTr("Turning animations off saves CPU and leaves the mascot on a still frame. Automatic compaction lives on the Context page.")
                                 }
+                                CheckBox {
+                                    text: qsTr("Smoother message streaming")
+                                    checked: config.smoothStreaming
+                                    onToggled: config.smoothStreaming = checked
+                                }
+                                Label {
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.Wrap
+                                    font.pixelSize: 11
+                                    color: theme.textDim
+                                    text: qsTr("On: every incoming word redraws the reply immediately (smoothest, uses more CPU while a reply streams). Off: redraws are grouped about 30 times a second, which looks almost the same and is lighter.")
+                                }
+                            }
+                        }
+
+                        GroupBox {
+                            title: qsTr("Experimental")
+                            Layout.fillWidth: true
+                            ColumnLayout {
+                                anchors.fill: parent
+                                CheckBox {
+                                    text: qsTr("Lower-CPU activity indicators")
+                                    checked: config.experimentalSteppedPulse
+                                    onToggled: config.experimentalSteppedPulse = checked
+                                }
+                                Label {
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.Wrap
+                                    font.pixelSize: 11
+                                    color: theme.textDim
+                                    text: qsTr("The pulsing dots (working / thinking) update about 10 times a second instead of animating continuously. The window then redraws far less while the agent is busy, which can cut CPU use noticeably. The dots look slightly less smooth. The mascot animation is not affected.")
+                                }
                             }
                         }
                     }

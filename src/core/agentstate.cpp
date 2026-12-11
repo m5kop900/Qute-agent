@@ -34,6 +34,7 @@ void AgentState::set(State s, const QString &detail)
     if (s != State::Waiting) {
         m_permissionId.clear();
         m_requestKind.clear();
+        m_pending.clear();
     }
     if (s != State::Working && s != State::Thinking && s != State::Waiting)
         m_tools.clear();
@@ -88,6 +89,42 @@ void AgentState::setWaiting(const QString &kind, const QString &id, const QStrin
     emit stateChanged();
 }
 
+void AgentState::addRequest(const QString &kind, const QString &id, const QString &detail)
+{
+    for (PendingRequest &r : m_pending) {
+        if (!id.isEmpty() && r.id == id) {          // the same request announced again (permission.updated)
+            r.detail = detail;
+            if (&r == &m_pending.first())
+                setWaiting(kind, id, detail);
+            return;
+        }
+    }
+    m_pending.append({kind, id, detail});
+    if (m_pending.size() == 1)
+        setWaiting(kind, id, detail);               // later requests queue behind the one on screen
+}
+
+void AgentState::resolveRequest(const QString &id)
+{
+    if (id.isEmpty()) {
+        if (!m_pending.isEmpty())
+            m_pending.removeFirst();
+    } else {
+        for (int i = 0; i < m_pending.size(); ++i) {
+            if (m_pending.at(i).id == id) {
+                m_pending.removeAt(i);
+                break;
+            }
+        }
+    }
+    if (!m_pending.isEmpty()) {
+        const PendingRequest &next = m_pending.first();
+        setWaiting(next.kind, next.id, next.detail);
+        return;
+    }
+    set(State::Thinking);
+}
+
 // OpenCode 2 reports tools as session.tool.input.* / called / progress / success / failed (+ session.shell.*).
 // Several tools can run at once, so "working" lasts until the LAST running call has finished.
 void AgentState::handleToolEvent(const QString &type, const QJsonObject &p)
@@ -112,6 +149,12 @@ void AgentState::handleEvent(const QString &type, const QJsonObject &p)
         return;   // stream says it is alive again via setConnected(true)
 
     const bool free = (m_state != State::Working && m_state != State::Waiting);   // may be overridden by "thinking" hints
+
+    if (type == QLatin1String("session.switched")) {   // another session: what the old one was doing no longer applies
+        m_tools.clear();
+        set(State::Idle);
+        return;
+    }
 
     // ---- turn lifecycle (V1 + V2) --------------------------------------------------------------------------------
     if (type == QLatin1String("session.status")) {
@@ -150,13 +193,22 @@ void AgentState::handleEvent(const QString &type, const QJsonObject &p)
             const QString res = p.value("resources").toArray().isEmpty() ? QString() : p.value("resources").toArray().first().toString();
             title = res.isEmpty() ? action : action + QStringLiteral(": ") + res;
         }
-        setWaiting(QStringLiteral("permission"), firstString(p, {"id", "requestID"}), title);
+        addRequest(QStringLiteral("permission"), firstString(p, {"id", "requestID"}), title);
+    } else if (type == QLatin1String("question.asked") || type == QLatin1String("question.v2.asked")) {
+        // Question.Request {id, sessionID, questions:[{question, header, options[], multiple?, custom?}], tool?}
+        const QJsonArray qs = p.value("questions").toArray();
+        QString title = qs.isEmpty() ? QString() : firstString(qs.first().toObject(), {"header", "question"});
+        addRequest(QStringLiteral("question"), firstString(p, {"id", "requestID"}),
+                   title.isEmpty() ? QStringLiteral("opencode asks a question") : title);
     } else if (type == QLatin1String("form.created")) {
-        // V2 replaced the question tool by forms: Form.Info {id, sessionID, title, fields[]}
-        setWaiting(QStringLiteral("form"), firstString(p, {"id", "formID"}),
+        // V2 forms: Form.Info {id, sessionID, title, mode, fields[]}
+        addRequest(QStringLiteral("form"), firstString(p, {"id", "formID"}),
                    firstString(p, {"title", "message"}).isEmpty() ? QStringLiteral("opencode asks a question") : firstString(p, {"title", "message"}));
-    } else if (type == QLatin1String("permission.replied") || type == QLatin1String("form.replied") || type == QLatin1String("form.cancelled")) {
-        set(State::Thinking);
+    } else if (type == QLatin1String("permission.replied") || type == QLatin1String("question.replied")
+               || type == QLatin1String("question.rejected") || type == QLatin1String("question.v2.replied")
+               || type == QLatin1String("question.v2.rejected") || type == QLatin1String("form.replied")
+               || type == QLatin1String("form.cancelled")) {
+        resolveRequest(firstString(p, {"id", "requestID", "formID"}));
 
     // ---- OpenCode 2 granular events ----------------------------------------------------------------------------------
     } else if (type.startsWith(QLatin1String("session.tool."))) {

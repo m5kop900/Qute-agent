@@ -138,11 +138,17 @@ void OpenCodeCatalog::onJson(const QString &path, const QJsonDocument &document,
         return;
     const QString bare = path.left(path.indexOf(QLatin1Char('?')));
     if (bare == QLatin1String("/api/command")) {
-        m_commands = parseCommands(document);
-        emit commandsChanged();
+        const QVariantList parsed = parseCommands(document);
+        if (parsed != m_commands) {           // a refresh that changed nothing must not rebuild the QML lists
+            m_commands = parsed;
+            emit commandsChanged();
+        }
     } else if (bare == QLatin1String("/api/model")) {
-        m_models = parseModels(document);
-        emit modelsChanged();
+        const QVariantList parsed = parseModels(document);
+        if (parsed != m_models) {
+            m_models = parsed;
+            emit modelsChanged();
+        }
     } else if (bare == QLatin1String("/api/model/default")) {
         const QVariantList list = parseModels(document);
         const QVariantMap model = list.isEmpty() ? QVariantMap() : list.first().toMap();
@@ -151,11 +157,17 @@ void OpenCodeCatalog::onJson(const QString &path, const QJsonDocument &document,
             emit defaultModelChanged();
         }
     } else if (bare == QLatin1String("/api/agent")) {
-        m_agents = parseAgents(document);
-        emit agentsChanged();
+        const QVariantList parsed = parseAgents(document);
+        if (parsed != m_agents) {
+            m_agents = parsed;
+            emit agentsChanged();
+        }
     } else if (bare == QLatin1String("/api/fs/find")) {
-        m_files = parseFiles(document);
-        emit filesChanged();
+        const QVariantList parsed = parseFiles(document);
+        if (parsed != m_files) {
+            m_files = parsed;
+            emit filesChanged();
+        }
     }
 }
 

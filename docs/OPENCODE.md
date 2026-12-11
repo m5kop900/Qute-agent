@@ -58,10 +58,14 @@ the V2 audit quoted in GetterSethya/Opencode-Android-Client#3.
   `session.reasoning.started|delta|ended`, `session.text.started|delta|ended`, `session.shell.started|ended`,
   `session.compaction.*`, `session.retry.scheduled`, ephemeral `session.status {status:{type}}` and `session.idle`.
 - **Permissions:** event `permission.asked` with `Permission.Request {id, sessionID, action, resources[], save?, metadata?, source?{type:"tool",messageID,callID}, message?}`,
-  `permission.replied`. Reply: `POST /api/session/{sessionID}/permission/{requestID}/reply` with `{"decision":"once|always|reject"}`.
+  `permission.replied`. Reply: `POST /api/session/{sessionID}/permission/{requestID}/reply` with `{"reply":"once|always|reject"}` (documented in the V2 reference; builds that predate it took `{"decision":…}`, which Qute retries on a 400 — **not yet confirmed against a live server**). Events may arrive as `permission.v2.asked`; the client strips the `.v2.`.
   The request can belong to a CHILD (sub-agent) session: answer in the session that asked (`OpenCodeClient::m_requestSession`).
-- **Questions are gone, replaced by Forms:** events `form.created|replied|cancelled`; reply `POST /api/session/{sid}/form/{fid}/reply {answer:{...}}`,
-  cancel `DELETE /api/session/{sid}/form/{fid}`. The overlay shows the title and offers "Cancel question"; answering fields is NOT implemented.
+- **Questions AND Forms both exist in V2** (the earlier note "Questions are gone" was wrong; the V2 reference lists both):
+  - Questions: events `question.asked|replied|rejected` (also `question.v2.*`); payload `{id, sessionID, questions:[{question, header, options:[{label, description}], multiple?, custom?}], tool?}`;
+    reply `POST /api/session/{sid}/question/{id}/reply {"answers":[["label",...],...]}` (one array per question; a typed answer is just another entry); reject `POST .../reject`; pending list `GET /api/session/{sid}/question`.
+  - Forms: events `form.created|replied|cancelled`; fields `string` (with `options` = select, `custom` = also free text), `number`, `integer`, `boolean`, `multiselect`, each with `required`, bounds/format/pattern, `when:[{key,op:eq|neq,value}]`; `mode:"url"` forms carry a URL instead of fields;
+    reply `POST /api/session/{sid}/form/{fid}/reply {"answer":{key:value}}` (400 `FormInvalidAnswerError` with a message when the answer is invalid, 409 when already settled); cancel `POST /api/session/{sid}/form/{fid}/cancel` (Qute used `DELETE .../form/{fid}` before and falls back to it); pending list `GET /api/session/{sid}/form`.
+  - Both are answered in the overlay (`InteractionState` + `InteractionCard.qml`).
 - **Projected messages** (`GET /api/session/{id}/message`): `{data:[...], cursor}`; assistant message = `{type:"assistant", agent, providerID, content:[{type:"text"|"reasoning"|"tool", ...}], time}`;
   text items carry `text`, tool items `{id, name, state}`.
 

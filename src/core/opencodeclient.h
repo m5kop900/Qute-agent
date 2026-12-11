@@ -56,7 +56,25 @@ public:
     Q_INVOKABLE bool sendPromptWithFiles(const QString &text, const QVariantList &files, const QVariantList &agents);
     Q_INVOKABLE void abort();
     Q_INVOKABLE void answerPermission(const QString &permissionId, const QString &response); // once|always|reject
-    Q_INVOKABLE void cancelForm(const QString &formId);   // OpenCode 2: dismiss a question the agent asked
+    Q_INVOKABLE void cancelForm(const QString &formId);   // OpenCode 2: dismiss a form the agent opened
+    // Interactive requests, answered in the session that asked (it may be a child/sub-agent session, or a session
+    // that is not the current one any more). Each ends in serverEvent(<kind>.replied|rejected|cancelled) when the
+    // server accepted the answer, and always in interactionResult().
+    //   permission: V2 POST /api/session/{sid}/permission/{id}/reply {reply}   (V1: /session/{sid}/permissions/{id})
+    //   question:   V2 POST /api/session/{sid}/question/{id}/reply {answers:[[label,...],...]} | .../reject
+    //   form:       V2 POST /api/session/{sid}/form/{id}/reply {answer:{key:value}} | .../cancel
+    void replyPermission(const QString &sessionId, const QString &id, const QString &decision);
+    void answerQuestion(const QString &sessionId, const QString &id, const QJsonArray &answers);
+    void rejectQuestion(const QString &sessionId, const QString &id);
+    void answerForm(const QString &sessionId, const QString &id, const QJsonObject &answer);
+    void cancelForm(const QString &sessionId, const QString &id);
+    // Feeds an event as if it had arrived on the stream (used to adopt requests recovered from the server's pending
+    // lists, so the sprite, the conversation and the interaction card all see them through the same path).
+    Q_INVOKABLE void injectEvent(const QString &type, const QJsonObject &properties) { handleBusEvent(type, properties); }
+    // Our session and its sub-agent sessions: the sessions whose pending requests the user can answer here.
+    QStringList interactionSessions() const;
+    // Whether this server generation has the question/form/permission routes (V2 only for forms).
+    bool supportsForms() const { return isV2(); }
     // OpenCode 2 selection endpoints. Both answer 204 and persist on the session; on success a synthetic
     // event is emitted so the UI updates immediately (same pattern as answerPermission).
     Q_INVOKABLE void selectAgent(const QString &agent);
@@ -77,6 +95,13 @@ public:
     void fetchJson(const QString &path);
 
     // pure helpers (unit-tested)
+    // OpenCode 2 builds name some events "<domain>.v2.<name>" (question.v2.asked, permission.v2.asked); the rest of
+    // Qute only knows the plain "<domain>.<name>".
+    static QString normalizeEventType(const QString &type);
+    // {_tag, message} of an error body (OpenCode 2 error schema: FormInvalidAnswerError, QuestionNotFoundError, ...).
+    struct ApiError { QString tag; QString message; };
+    static ApiError parseApiError(const QByteArray &body);
+    static bool isSettledError(int httpStatus, const ApiError &e);
     static QString assistantTextAfterLastUser(const QJsonArray &messagesAscending);
     static QJsonArray extractArray(const QJsonDocument &doc);
 
@@ -99,6 +124,10 @@ signals:
     void sessionsListFailed();
     // Result of fetchJson() for the catalog service. status is the HTTP status code (0 = network error).
     void jsonFetched(const QString &path, const QJsonDocument &document, int status);
+    // Outcome of answerQuestion/answerForm/replyPermission/... `ok`: the server took the answer. `settled`: the server
+    // no longer has the request pending (answered elsewhere, expired, or the server restarted): the UI drops it.
+    // Otherwise `message` says why it failed and the request stays pending so the user can fix the answer / retry.
+    void interactionResult(const QString &id, const QString &kind, bool ok, bool settled, const QString &message);
 
 private:
     bool isV2() const { return m_api == Api::V2; }
@@ -111,6 +140,7 @@ private:
     bool m_lostConnection = false;    // the connection dropped and has not come back yet
     QTimer m_heartbeat;
     qint64 m_lastEventMs = 0;         // when the last event arrived on the stream (stall detection)
+    bool m_compactPending = false;    // a /compact was requested and its end event has not arrived yet
     void probeV2Info();
     void apiDecided(const QString &version);
     void notRunning();
@@ -135,6 +165,12 @@ private:
     void turnEnded(bool synthesizeIdleEvent);
     void reconcileMessages();
     void fetchMessages(int limit, bool updateResponseText);
+    // One reply to an interactive request. `attempts` are tried in order while the server answers 400 (a different
+    // body dialect) or an unknown route (404/405 without an error tag); see opencodeclient.cpp.
+    struct Attempt { QString method; QString path; QByteArray body; };
+    void sendInteractionReply(const QString &kind, const QString &sessionId, const QString &id,
+                              const QList<Attempt> &attempts, const QString &doneEvent, const QJsonObject &doneProps,
+                              int attempt = 0);
 
     AppConfig *m_config;
     QNetworkAccessManager *m_nam;

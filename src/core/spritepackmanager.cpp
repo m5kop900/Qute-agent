@@ -98,6 +98,13 @@ bool SpritePackManager::load(const QString &packId, const QString &variant)
     for (const QJsonValue &v : m.value("variants").toArray())
         variants << v.toString();
 
+    const QString newVariant = variants.contains(variant) ? variant : (variants.isEmpty() ? QString() : variants.first());
+    // AppConfig::changed fires for EVERY setting (session id, model, ...). Nothing that the sprite depends on changed:
+    // do not bump the revision, or every layer re-runs stateInfo() for nothing.
+    if (!m_fpsDirty && m_revision > 0 && dir == m_dir && newVariant == m_variant && m == m_manifest)
+        return true;
+    m_fpsDirty = false;
+
     m_dir = dir;
     m_id = m.value("id").toString(packId);
     m_manifest = m;
